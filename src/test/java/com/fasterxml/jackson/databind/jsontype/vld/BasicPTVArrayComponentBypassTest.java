@@ -68,6 +68,12 @@ public class BasicPTVArrayComponentBypassTest extends BaseMapTest
     }
 
     /**
+     * Abstract element type, never allow-listed (stand-in for {@code Base2534} of
+     * later versions' {@code BasicPTVWithArraysTest}).
+     */
+    static abstract class AbstractElement { }
+
+    /**
      * Custom validator that approves any array (and {@link SafePayload}), to verify
      * that element type validation does not depend on {@link BasicPolymorphicTypeValidator}.
      */
@@ -319,6 +325,36 @@ public class BasicPTVArrayComponentBypassTest extends BaseMapTest
         out = mapper.readValue(mapper.writeValueAsString(input), ObjectWrapper.class);
         assertEquals(Object[].class, out.value.getClass());
         assertArrayEquals(new Object[] { "a", Integer.valueOf(3) }, (Object[]) out.value);
+    }
+
+    // [CVE-2026-110879]: `Number` is not abstract-like wrt gadgets: accepted
+    // without allow-listing (elements are scalars or have type ids of their own)
+    // (NOTE: later versions test this with `allowIfSubTypeIsArray()`, which does not
+    // exist here: a rule matching all array class names is used instead)
+    public void testNumberArrayAccepted() throws Exception {
+        ObjectMapper mapper = jsonMapperBuilder()
+                .activateDefaultTyping(BasicPolymorphicTypeValidator.builder()
+                        .allowIfSubType(ALL_ARRAYS)
+                        .build(), DefaultTyping.NON_FINAL)
+                .build();
+        final Number[] input = new Number[] { 1, 2.5 };
+        ObjectWrapper inputWrapper = new ObjectWrapper();
+        inputWrapper.value = input;
+        ObjectWrapper w = mapper.readValue(mapper.writeValueAsString(inputWrapper),
+                ObjectWrapper.class);
+        assertEquals(Number[].class, w.value.getClass());
+        assertArrayEquals(input, (Number[]) w.value);
+
+        // but not other abstract element types
+        ObjectWrapper abstractWrapper = new ObjectWrapper();
+        abstractWrapper.value = new AbstractElement[0];
+        final String json = mapper.writeValueAsString(abstractWrapper);
+        try {
+            mapper.readValue(json, ObjectWrapper.class);
+            fail("Should not pass");
+        } catch (InvalidTypeIdException e) {
+            verifyException(e, "$AbstractElement");
+        }
     }
 
     private ObjectMapper mapperWithSafePayloadAndArrays() {
