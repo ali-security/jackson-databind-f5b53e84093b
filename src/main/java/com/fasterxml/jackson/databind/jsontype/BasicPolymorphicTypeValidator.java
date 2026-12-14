@@ -17,6 +17,18 @@ import com.fasterxml.jackson.databind.cfg.MapperConfig;
  *<br>
  * For example:
  *<pre>
+ * PolymorphicTypeValidator ptv = BasicPolymorphicTypeValidator.builder()
+ *     // base type that polymorphism is enabled for
+ *     .allowIfBaseType(MyValue.class)
+ *     // accept any subtype of MyValue under our own package
+ *     .allowIfSubType("com.example.values.")
+ *     // and any concrete subtype of this specific safe interface
+ *     .allowIfSubType(SafeMarker.class)
+ *     .build();
+ *
+ *  ObjectMapper mapper = JsonMapper.builder()
+ *          .activateDefaultTyping(ptv, DefaultTyping.NON_FINAL)
+ *          .build();
  *</pre>
  *
  * @since 2.10

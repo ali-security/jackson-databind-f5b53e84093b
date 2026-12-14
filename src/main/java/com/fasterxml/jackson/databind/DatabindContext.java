@@ -1,5 +1,6 @@
 package com.fasterxml.jackson.databind;
 
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Type;
 import java.util.Locale;
 import java.util.TimeZone;
@@ -247,6 +248,11 @@ public abstract class DatabindContext
                 return _throwSubtypeClassNotAllowed(baseType, subClass, ptv);
             }
         }
+        // [databind#5981]: approval of an array type id must not extend to an element
+        // type the validator would deny (e.g. "[Lcom.example.EvilGadget;")
+        if (subType.isArrayType()) {
+            _validateArrayElementType(baseType, subClass, subType, ptv, config);
+        }
         return subType;
     }
 
@@ -272,7 +278,133 @@ public abstract class DatabindContext
                 return _throwSubtypeClassNotAllowed(baseType, subClass, ptv);
             }
         }
+        // [databind#5988]: even when the container class is approved (by name or
+        // by sub-type matcher), the attacker-supplied type parameters must still
+        // be validated -- otherwise a name-based allow-list for a safe container
+        // (e.g. "java.util.ArrayList") can be bypassed by smuggling a gadget
+        // class as a type argument (e.g. "java.util.ArrayList<EvilGadget>").
+        // The container itself was already validated above; walk its parameter
+        // tree (and array component, if any) and validate each node.
+        for (int i = 0, n = subType.containedTypeCount(); i < n; ++i) {
+            _validateTypeParameter(baseType, subType.containedType(i), ptv, config);
+        }
+        if (subType.isArrayType()) {
+            _validateTypeParameter(baseType, subType.getContentType(), ptv, config);
+        }
         return subType;
+    }
+
+    /**
+     * Helper for [databind#5988]: validate a single type parameter against the
+     * given {@link PolymorphicTypeValidator}, then recurse into its own contained
+     * types and array component (for nested generics like
+     * {@code Map<String, List<Evil>>} or {@code List<String[]>}).
+     *<p>
+     * Name-based and class-based allow rules are both consulted (matching the
+     * top-level container check), so a name-prefix configuration like
+     * {@code allowIfSubType("com.example.")} applies to type parameters as well.
+     *<p>
+     * {@code Object} is exempt: it is the canonical resolution of wildcards and
+     * unbound parameters, which cannot themselves carry attacker-controlled types.
+     * Enum types are also exempt: they are JVM-managed singletons resolved by
+     * name lookup (no attacker-controlled constructor or setter runs), so they
+     * cannot serve as gadget classes -- and a name-prefix PTV configuration that
+     * allow-lists a container like {@code EnumSet} should not have to also
+     * allow-list every enum class that may legitimately appear as its element.
+     *
+     * @since 2.18.8
+     */
+    private void _validateTypeParameter(JavaType baseType, JavaType param,
+            PolymorphicTypeValidator ptv, MapperConfig<?> config)
+        throws JsonMappingException
+    {
+        if (!param.isJavaLangObject() && !param.isEnumType()) {
+            // First consult the name-based allow rules (mirrors the container
+            // check in _resolveAndValidateGeneric), then fall back to the class-
+            // based check so all configured matchers can approve the parameter.
+            final String rawName = param.getRawClass().getName();
+            Validity vld = ptv.validateSubClassName(config, baseType, rawName);
+            if (vld == Validity.DENIED) {
+                throw invalidTypeIdException(baseType, rawName,
+                        "Configured `PolymorphicTypeValidator` (of type "
+                                + ClassUtil.classNameOf(ptv)
+                                + ") denied resolution of type parameter");
+            }
+            if (vld != Validity.ALLOWED) {
+                if (ptv.validateSubType(config, baseType, param) != Validity.ALLOWED) {
+                    throw invalidTypeIdException(baseType, rawName,
+                            "Configured `PolymorphicTypeValidator` (of type "
+                                    + ClassUtil.classNameOf(ptv)
+                                    + ") denied resolution of type parameter");
+                }
+            }
+        }
+        for (int i = 0, n = param.containedTypeCount(); i < n; ++i) {
+            _validateTypeParameter(baseType, param.containedType(i), ptv, config);
+        }
+        if (param.isArrayType()) {
+            _validateTypeParameter(baseType, param.getContentType(), ptv, config);
+        }
+    }
+
+    /**
+     * Helper for [databind#5981]: validate the element type of an array type id
+     * (like {@code "[Lcom.example.Foo;"}) that the given {@link PolymorphicTypeValidator}
+     * has approved. If the approval came from a rule that accepts any array regardless
+     * of its element type (for example {@code allowIfSubType(Object[].class)}, or a
+     * sub-type name pattern matching all array class names), elements without type ids
+     * of their own would be instantiated without any further validator invocation:
+     * wrapping a denied class as an array (e.g. {@code Evil[]}) would bypass the
+     * sub-class allow-list. So the innermost element type (arrays are unwrapped
+     * recursively for nested arrays) must be approved as well, by name-based or
+     * class-based rules. A rule that approves the array type specifically (like
+     * {@code allowIfSubType(Foo[].class)}; that is, one that does not also approve
+     * {@code Object[]}) covers its element type too.
+     *<p>
+     * Primitive, abstract and interface element types (as well as {@code Object} and
+     * Enum types) are accepted without an explicit allow-list entry: primitives and
+     * enums can't carry gadget chains; abstract / interface / {@code Object} elements
+     * are not directly instantiable and rely on per-element type-id resolution, which
+     * itself runs the polymorphic type validator on the concrete sub-type.
+     */
+    private void _validateArrayElementType(JavaType baseType, String subClass,
+            JavaType arrayType, PolymorphicTypeValidator ptv, MapperConfig<?> config)
+        throws JsonMappingException
+    {
+        JavaType elemType = arrayType.getContentType();
+        while (elemType.isArrayType()) {
+            elemType = elemType.getContentType();
+        }
+        final Class<?> elemClass = elemType.getRawClass();
+        if (elemClass.isPrimitive() || elemClass.isInterface()
+                || Modifier.isAbstract(elemClass.getModifiers())
+                || elemType.isJavaLangObject() || elemType.isEnumType()) {
+            return;
+        }
+        // Approval specific to the array type covers its element type; only one that
+        // would accept any array (as indicated by acceptance of `Object[]`) does not
+        final JavaType objectArrayType = config.getTypeFactory().constructArrayType(Object.class);
+        if (!_isApprovedSubType(baseType, objectArrayType, ptv, config)) {
+            return;
+        }
+        if (!_isApprovedSubType(baseType, elemType, ptv, config)) {
+            throw invalidTypeIdException(baseType, subClass,
+                    "Configured `PolymorphicTypeValidator` (of type "
+                            + ClassUtil.classNameOf(ptv)
+                            + ") denied resolution of array element type "
+                            + ClassUtil.nameOf(elemClass));
+        }
+    }
+
+    private static boolean _isApprovedSubType(JavaType baseType, JavaType subType,
+            PolymorphicTypeValidator ptv, MapperConfig<?> config)
+        throws JsonMappingException
+    {
+        Validity vld = ptv.validateSubClassName(config, baseType, subType.getRawClass().getName());
+        if (vld == Validity.INDETERMINATE) {
+            vld = ptv.validateSubType(config, baseType, subType);
+        }
+        return (vld == Validity.ALLOWED);
     }
 
     protected <T> T _throwNotASubtype(JavaType baseType, String subType) throws JsonMappingException {
