@@ -28,7 +28,11 @@ public class TokenBufferDeserializer extends StdScalarDeserializer<TokenBuffer> 
 
     @Override
     public TokenBuffer deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
-        return createBufferInstance(p).deserialize(p, ctxt);
+        // [databind#6482]: Value is retained (as property value),
+        //   so must not refer to (and keep reachable) contents of source buffers
+        return createBufferInstance(p)
+                .allowSourceReferences(false)
+                .deserialize(p, ctxt);
     }
 
     protected TokenBuffer createBufferInstance(JsonParser p) {
