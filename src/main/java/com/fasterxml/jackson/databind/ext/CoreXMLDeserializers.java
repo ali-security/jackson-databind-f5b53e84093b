@@ -61,6 +61,16 @@ public class CoreXMLDeserializers extends Deserializers.Base
     protected final static int TYPE_QNAME = 3;
 
     /**
+     * Maximum length of a textual {@link Duration} or {@link XMLGregorianCalendar}
+     * value passed to {@link DatatypeFactory}, which parses numeric components with
+     * the O(n^2) {@code BigInteger(String)}/{@code BigDecimal(String)} constructors.
+     *<p>
+     * [databind#6127]: upstream bounds this with {@code StreamReadConstraints}, which
+     * jackson-core 2.10 does not have, so a fixed limit is used instead.
+     */
+    protected final static int MAX_VALUE_LENGTH = 2000;
+
+    /**
      * Combo-deserializer that supports deserialization of somewhat optional
      * javax.xml types {@link QName}, {@link Duration} and {@link XMLGregorianCalendar}.
      * Combined into a single class to eliminate bunch of one-off implementation
@@ -99,10 +109,16 @@ public class CoreXMLDeserializers extends Deserializers.Base
         {
             switch (_kind) {
             case TYPE_DURATION:
+                // [databind#6127] Length of the whole value is checked as a conservative
+                // upper bound: it is never shorter than any single numeric component.
+                _validateLength(value, ctxt);
                 return _dataTypeFactory.newDuration(value);
             case TYPE_QNAME:
                 return QName.valueOf(value);
             case TYPE_G_CALENDAR:
+                // [databind#6127] Similar to TYPE_DURATION above, checked before the
+                // value can reach DatatypeFactory.newXMLGregorianCalendar()
+                _validateLength(value, ctxt);
                 Date d;
                 try {
                     d = _parseDate(value, ctxt);
@@ -115,6 +131,17 @@ public class CoreXMLDeserializers extends Deserializers.Base
                 return _gregorianFromDate(ctxt, d);
             }
             throw new IllegalStateException();
+        }
+
+        // [databind#6127]
+        protected void _validateLength(String value, DeserializationContext ctxt)
+            throws JsonMappingException
+        {
+            if (value.length() > MAX_VALUE_LENGTH) {
+                throw ctxt.weirdStringException(value, _valueClass, String.format(
+                        "value length (%d) exceeds the maximum allowed (%d)",
+                        value.length(), MAX_VALUE_LENGTH));
+            }
         }
 
         protected XMLGregorianCalendar _gregorianFromDate(DeserializationContext ctxt,
